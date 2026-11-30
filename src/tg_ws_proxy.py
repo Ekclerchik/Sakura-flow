@@ -218,13 +218,14 @@ class _WsPool:
 
     @staticmethod
     async def _connect_one(target_ip, domains) -> Optional[RawWebSocket]:
-        async def _try(domain, fronted):
+        async def _try(domain, fronted=False):
             try:
                 # Меняем sprinthost.ru на web.telegram.org!
                 sni_domain = "web.telegram.org" if fronted else None
-                return await RawWebSocket.connect(
-                    target_ip, domain, timeout=7 if fronted else 8,
-                    sni=sni_domain)
+                async with _ws_connect_gate():
+                    return await RawWebSocket.connect(
+                        target_ip, domain, timeout=7 if fronted else 8,
+                        sni=sni_domain)
             except WsHandshakeError as exc:
                 if exc.is_redirect:
                     raise
@@ -320,6 +321,22 @@ class _WsPool:
         self._tasks.clear()
 
 _ws_pool = _WsPool()
+
+# Прямые WS-хендшейки к Telegram нельзя гонять параллельно: на один IP
+# одновременно уходили kws* от всех клиентов + рефилл пула, и часть из них
+# висела до timeout, уходя в CF. Семафор создаём лениво под текущий loop —
+# прокси перезапускается в новом event loop, а старый семафор уже чужой.
+_direct_ws_sem = None
+_direct_ws_sem_loop = None
+
+
+def _ws_connect_gate():
+    global _direct_ws_sem, _direct_ws_sem_loop
+    loop = asyncio.get_running_loop()
+    if _direct_ws_sem is None or _direct_ws_sem_loop is not loop:
+        _direct_ws_sem = asyncio.Semaphore(1)
+        _direct_ws_sem_loop = loop
+    return _direct_ws_sem
 
 
 async def _handle_client(reader, writer, secret: bytes):
@@ -544,7 +561,9 @@ async def _handle_client(reader, writer, secret: bytes):
                 url = f'wss://{domain}/apiws'
                 log.info("[%s] DC%d%s -> %s via %s", label, dc, media_tag, url, target)
                 try:
-                    ws = await RawWebSocket.connect(target, domain, timeout=ws_timeout)
+                    async with _ws_connect_gate():
+                        ws = await RawWebSocket.connect(
+                            target, domain, timeout=ws_timeout)
                     return ('ok', ws, domain)
                 except WsHandshakeError as exc:
                     return ('redirect' if exc.is_redirect else 'error', exc, domain)
