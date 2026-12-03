@@ -153,8 +153,18 @@ def _wait_service_running(timeout=15):
     start = time.time()
     while time.time() - start < timeout:
         result = _sc_query()
-        if result and (result.stdout and _RUN_RE.search(result.stdout)):
+        out = (result.stdout or "") if result else ""
+        if out and _RUN_RE.search(out):
             return True
+      
+        if out and _STOP_RE.search(out) and time.time() - start >= 1.5:
+            m = re.search(r"WIN32_EXIT_CODE\s*:\s*(\d+)", out)
+            try:
+                code = int(m.group(1)) if m else None
+            except (AttributeError, ValueError):
+                code = None
+            if code in (_FWP_E_IN_USE, 1067):
+                return False
         time.sleep(0.5)
     return False
 
@@ -430,17 +440,24 @@ def _has_default_route():
         return False
 
 
-def _wait_for_network(timeout=60):
+def _wait_for_network(timeout=15):
     """Ждать появления маршрута по умолчанию до timeout сек (баг 1: при
     автостарте Wi-Fi ещё ассоциируется; запущенный в этот момент winws ломал
     ассоциацию). Возвращает True, если сеть появилась. При таймауте НЕ блокируем
-    старт навсегда — запускаем как есть (пользователь мог запустить без сети)."""
+    старт навсегда — запускаем как есть (пользователь мог запустить без сети).
+
+    60с давали «Starting...» на минуту при ложном отсутствии маршрута (VPN,
+    странный адаптер, гонка после сна) — для ручного старта из трея это
+    выглядело как зависание. 15с достаточно для Wi-Fi-ассоциации, дальше
+    стартуем как есть: это тот же безопасный fallback, только раньше."""
     if _has_default_route():
         return True
     logging.info(f"[SERVICE] Сети ещё нет — жду появления маршрута по умолчанию (до {timeout}с)...")
     start = time.time()
     while time.time() - start < timeout:
-        time.sleep(1.5)
+        if _shutting_down:
+            return False
+        time.sleep(1.0)
         if _has_default_route():
             logging.info(f"[SERVICE] Сеть появилась через {time.time() - start:.0f}с ожидания")
             return True
@@ -466,12 +483,12 @@ def _service_state(name):
     return "неизвестно"
 
 
-def _diag_environment_lines(ts=None, windivert=None):
+def _diag_environment_lines(ts=None, windivert=None, has_route=None):
     """Список строк-фактов окружения на момент старта winws. Логируется при
     каждом запуске и добавляется в describe_start_failure — разбор жалоб
     «не десинкается» не должен требовать вопросов к пользователю (баги 2/3).
-    ts/windivert передаёт _start_locked, чтобы не повторять уже сделанные
-    netsh и sc query; failure-путь вызывает без аргументов и проверяет заново."""
+    ts/windivert/has_route передаёт _start_locked, чтобы не повторять уже
+    сделанные netsh/sc query; failure-путь вызывает без аргументов и проверяет заново."""
     if ts is None:
         ts = _tcp_timestamps_enabled()
     ts_txt = ("включены" if ts else
@@ -479,8 +496,10 @@ def _diag_environment_lines(ts=None, windivert=None):
               "не удалось проверить")
     if windivert is None:
         windivert = _windivert_state()
+    if has_route is None:
+        has_route = _has_default_route()
     lines = [
-        f"маршрут по умолчанию: {'есть' if _has_default_route() else 'НЕТ'}",
+        f"маршрут по умолчанию: {'есть' if has_route else 'НЕТ'}",
         f"активное подключение: {_active_connection_desc()}",
         f"TCP timestamps: {ts_txt}",
         f"WinDivert: {windivert}; BFE: {_service_state('bfe')}",
@@ -769,11 +788,11 @@ def _start_locked(batch_path, display_version):
     # ещё ассоциируется — раньше winws в этот момент ломал ассоциацию (или
     # стартовал «в никуда»). При таймауте старт продолжается как есть
     # (не блокируем навсегда).
-    _wait_for_network()
+    has_route = _wait_for_network()
     if _shutting_down:
         return False
 
-    for line in _diag_environment_lines(ts=ts_state, windivert=wd_state):
+    for line in _diag_environment_lines(ts=ts_state, windivert=wd_state, has_route=has_route):
         logging.info(f"[SERVICE] Состояние на старте: {line}")
 
     try:
