@@ -71,6 +71,9 @@ DROP_FILES = (
     "WinDivert.dll",
     # --- pywin32 WMI extension, never imported ---
     "_wmi.pyd",
+    # --- unused stdlib native modules ---
+    "sqlite3.dll",
+    "_sqlite3.pyd",
 )
 
 # Whole directories (relative to _internal).
@@ -87,6 +90,15 @@ DROP_DIRS = (
     "scipy",
     "matplotlib",
     "pandas",
+    # Dev/REPL junk: jedi/typeshed alone is ~12 MB unpacked.
+    "jedi",
+    "parso",
+    "IPython",
+    "prompt_toolkit",
+    "wcwidth",
+    "click",
+    "attr",
+    "attrs",
 )
 
 
@@ -179,6 +191,12 @@ def main() -> int:
     # Package metadata SBOMs are not needed at runtime (e.g. cryptography dist-info)
     for sbom_dir in INTERNAL.glob("*.dist-info/sboms"):
         drop_paths.append(str(sbom_dir.relative_to(INTERNAL)).replace("\\", "/"))
+    # Метаданные dev-пакетов, которые мы исключаем: сами пакеты удалятся, но
+    # dist-info может остаться и бесполезно занимать место.
+    for junk in ("jedi", "parso", "IPython", "ipython", "prompt_toolkit",
+                 "wcwidth", "click", "attrs", "attr"):
+        for di in INTERNAL.glob(f"{junk}-*.dist-info"):
+            drop_paths.append(str(di.relative_to(INTERNAL)).replace("\\", "/"))
 
     for rel in drop_paths:
         path = INTERNAL / rel

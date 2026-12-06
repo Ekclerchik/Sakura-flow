@@ -35,6 +35,19 @@ PYINSTALLER_ARGS = [
     "--exclude-module", "pillow",
     "--exclude-module", "matplotlib",
     "--exclude-module", "pandas",
+    # Dev/REPL packages: PyInstaller иногда подтягивает их из окружения сборки.
+    # Приложению не нужны; jedi один даёт ~12 МБ распакованного мусора.
+    "--exclude-module", "jedi",
+    "--exclude-module", "parso",
+    "--exclude-module", "IPython",
+    "--exclude-module", "ipython",
+    "--exclude-module", "prompt_toolkit",
+    "--exclude-module", "wcwidth",
+    "--exclude-module", "click",
+    "--exclude-module", "attr",
+    "--exclude-module", "attrs",
+    # Неиспользуемые stdlib-модули, которые PyInstaller иногда тащит.
+    "--exclude-module", "sqlite3",
     "src/main.py",
 ]
 
