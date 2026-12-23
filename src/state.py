@@ -27,6 +27,7 @@ DEFAULT_STATE = {
     "mtproto_secret": None,
     "game_filter_mode": None,
     "ipset_mode": None,
+    "youtube_ws_mode": "ws-disorder",
     "custom_dc_redirects": {}
 }
 
@@ -56,6 +57,7 @@ def _build_state(source):
         "mtproto_secret": _validate_secret(source.get("mtproto_secret")),
         "game_filter_mode": source.get("game_filter_mode"),
         "ipset_mode": source.get("ipset_mode"),
+        "youtube_ws_mode": source.get("youtube_ws_mode", "ws-disorder"),
         "custom_dc_redirects": source.get("custom_dc_redirects", {})
     })
     return data

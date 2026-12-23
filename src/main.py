@@ -1,4 +1,4 @@
-"""Main entry point for Sakura Flow application."""
+"""Main entry point for Sakura Flow."""
 import sys
 import os
 import logging
@@ -203,8 +203,8 @@ def _main_inner():
             state.save_state(last_bat=last_bat, stopped=False)
             logging.info(f"[STRATEGY] Автозапуск: стратегия по умолчанию {last_bat}")
 
-    if last_bat:
-        logging.info(f"[STRATEGY] Восстановление стратегии: {last_bat}")
+    if last_bat:    
+        logging.info(f"[STRATEGY] Восстановление стратегии: {last_bat}")    
         for b in bat_files:
             if b.stem == last_bat:
                 threading.Thread(target=lambda b=b: service.start_service(b, b.stem), daemon=True).start()
@@ -214,6 +214,7 @@ def _main_inner():
     
     app_state = state.load_state()
     port = app_state.get("mtproto_port", 1443)
+
     host = app_state.get("mtproto_host", "127.0.0.1")
     tools.stop_mtproto_proxy(port=port, host=host, wait=False)
     

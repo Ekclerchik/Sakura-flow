@@ -11,9 +11,13 @@ from PyQt5.QtWidgets import (QApplication, QSystemTrayIcon, QMenu, QAction, QWid
 from PyQt5.QtGui import QDesktopServices, QIcon, QCursor, QPixmap, QKeySequence, QPalette, QColor
 from PyQt5.QtCore import QUrl, Qt, QTimer, QMetaObject, Q_ARG, pyqtSlot, QObject, QPoint
 
+_APP_ID = "Ekcler.SakuraFlow"
+_APP_DISPLAY_NAME = "Sakura Flow"
+
 try:
-    myappid = 'ekcler.sakuraflow.v1.2'
-    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(myappid)
+    # AUMID один для процесса и окон (см. _tag_top_windows): раньше процесс
+    # регистрировал другой ID и taskbar-группа могла не находить имя.
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(_APP_ID)
 except Exception:
     pass
 
@@ -26,9 +30,6 @@ except ImportError:
         sys.path.insert(0, _root)
     from src.config import ICON_PATH, CHECK_ICON_PATH, LOG_FILE
     from src import service, autostart, state, tools
-
-
-_APP_ID = "Ekcler.SakuraFlow"
 
 # Единый иконка приложения: раньше setWindowIcon(QIcon(ICON_PATH)) создавал
 # НОВЫЙ QIcon (и декодировал .ico заново) в 5 местах (окно, трей, диалоги).
@@ -304,12 +305,8 @@ class ListEditorWindow(QWidget):
 
         if self.restart_func:
             threading.Thread(target=_restart_task, daemon=True).start()
-            QMessageBox.information(self, "Success",
-                                    "List updated! Service restarted.")
         else:
             service.stop_service()
-            QMessageBox.information(self, "Success",
-                                    "List updated! Service stopped.")
         self.close()
 
     def closeEvent(self, event):
@@ -379,6 +376,7 @@ class NetworkToolsWindow(QWidget):
         
         self.game_filter_btn.setText(self._get_game_filter_label())
         self.ipset_btn.setText(self._get_ipset_label())
+        self.youtube_ws_btn.setText(self._get_youtube_ws_label())
         
         self.log_area.append("")
         self.timer = QTimer(self)
@@ -543,6 +541,13 @@ class NetworkToolsWindow(QWidget):
             QPushButton:hover { background-color: rgba(70, 130, 255, 0.35); border: 1px solid #5a8fff; }
         """)
         layout.addWidget(self.clear_discord_btn)
+        self.youtube_ws_btn = QPushButton(self._get_youtube_ws_label())
+        self.youtube_ws_btn.setStyleSheet("""
+            QPushButton { background-color: rgba(255, 23, 68, 0.18); border: 1px solid #ff1744; color: #ff4d6d; font-weight: bold; padding: 8px; border-radius: 4px; }
+            QPushButton:hover { background-color: rgba(255, 23, 68, 0.32); border: 1px solid #ff5252; color: #ff6b81; }
+            QPushButton:pressed { background-color: rgba(255, 23, 68, 0.45); border: 1px solid #ff8a9a; }
+        """)
+        layout.addWidget(self.youtube_ws_btn)
 
         layout.addSpacing(4)
         layout.addWidget(QLabel("MTPROTO PROXY:"))
@@ -649,6 +654,7 @@ class NetworkToolsWindow(QWidget):
         self.clear_discord_btn.clicked.connect(self.clear_discord_cache)
         self.game_filter_btn.clicked.connect(self.toggle_game_filter)
         self.ipset_btn.clicked.connect(self.toggle_ipset)
+        self.youtube_ws_btn.clicked.connect(self.toggle_youtube_ws)
 
         self.log_append(f"📄 Лог: {LOG_FILE}")
 
@@ -703,6 +709,9 @@ class NetworkToolsWindow(QWidget):
     def _get_ipset_label(self):
         return tools.get_ipset_status()
 
+    def _get_youtube_ws_label(self):
+        return tools.get_youtube_ws_label()
+
     def toggle_game_filter(self):
         current = tools.get_game_filter_mode()
         order = ["disabled", "all", "tcp", "udp"]
@@ -724,6 +733,17 @@ class NetworkToolsWindow(QWidget):
             self.log_append(f"IPSet: {next_mode}")
         else:
             self.log_append(f"[IPSet] Failed to switch to {next_mode}", "red")
+        self.log_append("Restart required to apply")
+
+    def toggle_youtube_ws(self):
+        current = tools.get_youtube_ws_mode()
+        order = list(tools.YOUTUBE_WS_MODES)
+        next_mode = order[(order.index(current) + 1) % len(order)] if current in order else order[0]
+        if tools.set_youtube_ws_mode(next_mode):
+            self.youtube_ws_btn.setText(self._get_youtube_ws_label())
+            self.log_append(f"YouTube WS: {next_mode}")
+        else:
+            self.log_append(f"[YouTube WS] Failed to switch to {next_mode}", "red")
         self.log_append("Restart required to apply")
 
     def clear_discord_cache(self):
@@ -1052,7 +1072,7 @@ def _taskbar_structures():
     cached = getattr(_taskbar_structures, "_c", None)
     if cached is not None:
         return cached
-    from ctypes import (Structure, Union, c_wchar_p)
+    from ctypes import Structure, Union, c_wchar_p, c_ulonglong
     from ctypes import wintypes
 
     class GUID(Structure):
@@ -1063,7 +1083,9 @@ def _taskbar_structures():
         _fields_ = [("fmtid", GUID), ("pid", wintypes.DWORD)]
 
     class _PV_UNION(Union):
-        _fields_ = [("pwszVal", c_wchar_p)]
+        # Реальный PROPVARIANT = 24 байта: union занимает 16 байт (DECIMAL),
+        # иначе GetValue/SetValue читают/пишут за пределами структуры.
+        _fields_ = [("pwszVal", c_wchar_p), ("_pad", c_ulonglong * 2)]
 
     class PROPVARIANT(Structure):
         _anonymous_ = ("_u",)
@@ -1081,6 +1103,14 @@ def _taskbar_structures():
         PKEY_AppUserModel_ID=PROPERTYKEY(
             GUID(0x9f4c2855, 0x9f79, 0x4b39,
                  (0xa8, 0xd0, 0xe1, 0xd4, 0x2d, 0xe1, 0xd5, 0x03)), 5),
+        # Windows использует RelaunchDisplayNameResource ТОЛЬКО вместе с
+        # RelaunchCommand: если одной из парных property нет — игнорируются обе.
+        PKEY_AppUserModel_RelaunchCommand=PROPERTYKEY(
+            GUID(0x9f4c2855, 0x9f79, 0x4b39,
+                 (0xa8, 0xd0, 0xe1, 0xd4, 0x2d, 0xe1, 0xd5, 0x03)), 2),
+        PKEY_AppUserModel_RelaunchDisplayNameResource=PROPERTYKEY(
+            GUID(0x9f4c2855, 0x9f79, 0x4b39,
+                 (0xa8, 0xd0, 0xe1, 0xd4, 0x2d, 0xe1, 0xd5, 0x03)), 4),
     )
     _taskbar_structures._c = cached
     return cached
@@ -1089,11 +1119,23 @@ def _taskbar_structures():
 _tag_idle_passes = {"n": 0}
 
 
+def _relaunch_command():
+    """Команда перезапуска для пары AppUserModel.Relaunch* (см. docs:
+    RelaunchCommand и RelaunchDisplayNameResource задаются только вместе)."""
+    exe = sys.executable
+    parts = [f'"{exe}"']
+    if not getattr(sys, 'frozen', False) and sys.argv:
+        script = os.path.abspath(sys.argv[0])
+        parts.append(f'"{script}"')
+    return ' '.join(parts)
+
+
 def _tag_top_windows():
-    """Проставляет каждому верхнеуровневому окному свой AppUserModelID через
-    SHGetPropertyStoreForWindow (PKEY_AppUserModel_ID). Без этого ПКМ-меню
-    панели задач берёт имя из exe и пишет «python» — даже при установленном
-    AppUserModelID процесса. С тегом меню показывает «Sakura Flow».
+    """Проставляет каждому верхнеуровневому окну AppUserModelID и явное имя
+    группы через SHGetPropertyStoreForWindow: PKEY_AppUserModel_ID и
+    PKEY_AppUserModel_RelaunchDisplayNameResource. Без ID ПКМ-меню панели задач
+    берёт имя из exe и пишет «python»; без display name Windows склеивает
+    FileDescription из version.py + «Application». С тегами — «Sakura Flow».
 
     Возвращает число заново помеченных окон: tag_timer глушится после нескольких
     «пустых» проходов и возобновляется через _wake_taskbar_tagging при
@@ -1106,6 +1148,11 @@ def _tag_top_windows():
         PROPERTYKEY, PROPVARIANT = s["PROPERTYKEY"], s["PROPVARIANT"]
         IID_IPropertyStore = s["IID_IPropertyStore"]
         PKEY_AppUserModel_ID = s["PKEY_AppUserModel_ID"]
+        PKEY_AppUserModel_Command = s[
+            "PKEY_AppUserModel_RelaunchCommand"]
+        PKEY_AppUserModel_DisplayName = s[
+            "PKEY_AppUserModel_RelaunchDisplayNameResource"]
+        relaunch_cmd = _relaunch_command()
 
         tagged = 0
         for w in QApplication.topLevelWidgets():
@@ -1124,10 +1171,19 @@ def _tag_top_windows():
                 vtbl = cast(ps, POINTER(POINTER(c_void_p))).contents
                 pv = PROPVARIANT()
                 pv.vt = 31  # VT_LPWSTR
-                pv.pwszVal = _APP_ID
                 setvalue = cast(vtbl[6], CFUNCTYPE(
                     c_long, c_void_p, POINTER(PROPERTYKEY), POINTER(PROPVARIANT)))
+                commit = cast(vtbl[7], CFUNCTYPE(c_long, c_void_p))
+                # PKEY_AppUserModel_ID: свой ID вместо «python» в меню панели задач.
+                pv.pwszVal = _APP_ID
                 setvalue(ps, byref(PKEY_AppUserModel_ID), byref(pv))
+                # Парные Relaunch-свойства: без команды Windows игнорирует и
+                # display name, и подпись остаётся «Sakura Flow Application».
+                pv.pwszVal = relaunch_cmd
+                setvalue(ps, byref(PKEY_AppUserModel_Command), byref(pv))
+                pv.pwszVal = _APP_DISPLAY_NAME
+                setvalue(ps, byref(PKEY_AppUserModel_DisplayName), byref(pv))
+                commit(ps)
                 w._taskbar_tagged = True
                 tagged += 1
             finally:
@@ -1180,19 +1236,21 @@ def _show_first_run():
             pass
 
     first_run_html = (
-        "<b>\U0001F338 Sakura Flow запущен</b><br><br>"
-        "Приложение свернуто в <b>системный трей</b> \U0001F4CD<br>"
-        "(область уведомлений рядом с часами).<br><br>"
-        "\u2460 Нажми на иконку \U0001F338 \u2014 откроется меню<br>"
-        "\u2461 Выбери <b>\u26A1 Start</b> \u2014 включится обход блокировок<br>"
-        "\u2462 Готово \u2705 YouTube, Discord, Rocket League \u2014 вс\u0451 работает.<br>"
-        "&nbsp;&nbsp;&nbsp;<b>GameFilter:</b> TCP+UDP (рекомендуется) \u2699\uFE0F<br>"
-        "&nbsp;&nbsp;&nbsp;<b>IPSet:</b> any (рекомендуется) \u2699\uFE0F<br>"
-        "&nbsp;&nbsp;&nbsp;Настройки в \U0001F6E0\uFE0F Network Tools \u2192 GameFilter / IPSet<br><br>"
-        "<b>Для Telegram:</b><br>"
-        "\u2463 Открой \U0001F6E0\uFE0F Network Tools<br>"
-        "\u2464 Нажми <b>Open in TG</b> \U0001F517 \u2014 прокси запустится сам и в Telegram откроется ссылка подключения<br>"
-        "\u2465 В Telegram подтверди <b>Connect</b> \u2714\uFE0F"
+        "<b>🌸 Sakura Flow запущен</b><br><br>"
+    "Приложение свернуто в <b>системный трей</b> (область уведомлений рядом с часами).<br><br>"
+    "<b>1.</b> Нажми на иконку сакуры в трее, чтобы открыть меню.<br>"
+    "<b>2.</b> Выбери <b>Start</b> — включится обход блокировок.<br><br>"
+    "<b>Рекомендуемые параметры</b> (<i>Network Tools → GameFilter / IPSet</i>):<br>"
+    "&nbsp;&nbsp;• <b>GameFilter:</b> TCP+UDP<br>"
+    "&nbsp;&nbsp;• <b>IPSet:</b> any<br><br>"
+    "<b>YouTube WS</b>:<br>"
+    "&nbsp;&nbsp;• <b>ws-disorder</b> — основной режим (включён по умолчанию)<br>"
+    "&nbsp;&nbsp;• <b>ws-disorder2</b> / <b>ws-fake</b> — запасные режимы, если основной не помогает<br>"
+    "&nbsp;&nbsp;• <b>disabled</b> — отключить обработку YouTube WebSocket<br><br>"
+    "<b>Настройка Telegram:</b><br>"
+    "<b>1.</b> Открой <b>Network Tools</b>.<br>"
+    "<b>2.</b> Нажми <b>Open in TG</b> — прокси запустится сам и откроет ссылку в Telegram.<br>"
+    "<b>3.</b> Подтверди подключение кнопкой <b>Connect</b>."
     )
     dlg = _ReadBlock()
     dlg.setWindowTitle("Sakura Flow")
@@ -1237,6 +1295,7 @@ def create_tray_app(bat_files, register_sleep_handler=None):
 
     logging.info("[TRAY] creating tray icon...")
     tray = QSystemTrayIcon(_app_icon())
+    tray.setToolTip("Sakura flow")
     tray.show()
     logging.info("[TRAY] tray shown")
 

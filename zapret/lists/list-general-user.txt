@@ -1,1 +1,6 @@
+# Never leave this file empty
 domain.example.abc
+co.uk
+cloudflare.com
+cloudflare.dev
+workers.dev

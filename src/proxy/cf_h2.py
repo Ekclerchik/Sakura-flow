@@ -29,7 +29,8 @@ MAX_LANE_BYTES = 32 * 1024 * 1024
 MAX_LANE_REPLY_BYTES = 32 * 1024 * 1024
 DOMAIN_COOLDOWN = 30.0
 REQUEST_TIMEOUT = 65.0
-SETUP_TIMEOUT = 8.0
+# Keep H2 probe short so failed preflight doesn't delay media; CF WS fallback remains.
+SETUP_TIMEOUT = 2.5
 REPLAY_IDLE_SECONDS = 1.0
 REPLAY_REQUEST_SECONDS = 3.0
 REPLAY_CHECK_SECONDS = 0.25
@@ -876,10 +877,12 @@ class CfH2Pool:
         try:
             return await asyncio.wait_for(self._open(dc, label), SETUP_TIMEOUT)
         except asyncio.TimeoutError:
-            self.setup_retry_after[dc] = time.monotonic() + DOMAIN_COOLDOWN
+            # Short cooldown: H2 can be flaky but shouldn't block media for long.
+            cooldown = min(DOMAIN_COOLDOWN, 15.0)
+            self.setup_retry_after[dc] = time.monotonic() + cooldown
             stats.h2_errors += 1
             log.warning('[%s] H2 DC%d setup timed out; using WS for %.0fs',
-                        label, dc, DOMAIN_COOLDOWN)
+                        label, dc, cooldown)
             return None
 
     async def _open(self, dc: int, label: str) -> Optional[_HttpChannel]:
@@ -906,9 +909,13 @@ class CfH2Pool:
 
                     except (httpx.HTTPError, OSError, ValueError) as exc:
                         stats.h2_errors += 1
+                        delay = balancer.report_failure(base_domain, exc,
+                                                        dc_id=dc)
                         self.failed_until[host] = time.monotonic() + DOMAIN_COOLDOWN
-                        log.warning('[%s] H2 lane=%d preflight failed host=%s: %s: %s',
-                                    label, lane.lane_id, host, type(exc).__name__, exc)
+                        log.warning('[%s] H2 lane=%d preflight failed host=%s '
+                                    '(cooldown %.0fs): %s: %s',
+                                    label, lane.lane_id, host, delay,
+                                    type(exc).__name__, exc)
                         await lane.close()
                         continue
                     except asyncio.CancelledError:
@@ -920,7 +927,7 @@ class CfH2Pool:
                     self.lanes[host] = lane
                 self.next_channel += 1
                 channel = _HttpChannel(lane, self.next_channel, label)
-                balancer.update_domain_for_dc(dc, base_domain)
+                balancer.report_success(base_domain, dc_id=dc)
                 log.info('[%s] ROUTE DC%d media -> H2 lane=%d channel=%d host=%s '
                          'channels=%d tcp_connections=%d', label, dc, lane.lane_id,
                          channel.channel_id, host, len(lane.channels), lane.tcp_connections)

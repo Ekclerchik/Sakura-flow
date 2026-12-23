@@ -31,7 +31,9 @@ try:
     from src.proxy.bridge import MsgSplitter, CryptoCtx, do_fallback, bridge_ws_reencrypt
     from src.proxy.raw_websocket import RawWebSocket, WsHandshakeError, set_sock_opts
     from src.proxy.fake_tls import proxy_to_masking_domain, verify_client_hello, build_server_hello, FakeTlsStream, TLS_RECORD_HANDSHAKE
-    from src.proxy.balancer import balancer
+    from src.proxy.balancer import balancer, DomainHealthTracker
+    from src.proxy.pool import cf_worker_pool
+    from src.proxy.cf_h2 import CfH2Pool
 except ImportError:
     from proxy.utils import *
     from proxy.stats import stats
@@ -39,15 +41,20 @@ except ImportError:
     from proxy.bridge import MsgSplitter, CryptoCtx, do_fallback, bridge_ws_reencrypt
     from proxy.raw_websocket import RawWebSocket, WsHandshakeError, set_sock_opts
     from proxy.fake_tls import proxy_to_masking_domain, verify_client_hello, build_server_hello, FakeTlsStream, TLS_RECORD_HANDSHAKE
-    from proxy.balancer import balancer
+    from proxy.balancer import balancer, DomainHealthTracker
+    from proxy.pool import cf_worker_pool
+    from proxy.cf_h2 import CfH2Pool
 
 
 log = logging.getLogger('tg-mtproto-proxy')
 
 DC_FAIL_COOLDOWN = 30.0
 WS_FAIL_TIMEOUT = 2.0
+WS_BLACKLIST_TTL = 300.0
 ws_blacklist: Set[str] = set()
+ws_blacklist_until: Dict[str, float] = {}
 dc_fail_until: Dict[str, float] = {}
+_h2_pool = None
 
 
 def _try_handshake(handshake: bytes, secret: bytes) -> Optional[Tuple[int, bool, bytes, bytes]]:
@@ -125,13 +132,14 @@ class _WsPool:
 
     def __init__(self):
         self._idle: Dict[Tuple[int, bool], deque] = {}
-        self._refilling: Set[Tuple[int, bool]] = set()
+        self._refilling: Dict[Tuple[int, bool], asyncio.Task] = {}
         # Сильные ссылки на служебные задачи: event loop держит задачи только
         # слабо, и create_task() без ссылки мог быть собран GC вместе с
         # недоделанным соединением.
         self._tasks: Set[asyncio.Task] = set()
+        self.health = DomainHealthTracker('direct-ws')
 
-    def _spawn(self, coro) -> None:
+    def _spawn(self, coro) -> Optional[asyncio.Task]:
         try:
             task = asyncio.create_task(coro)
         except RuntimeError:
@@ -139,9 +147,10 @@ class _WsPool:
             close = getattr(coro, 'close', None)
             if close is not None:
                 close()
-            return
+            return None
         self._tasks.add(task)
         task.add_done_callback(self._task_done)
+        return task
 
     def _task_done(self, task: asyncio.Task) -> None:
         self._tasks.discard(task)
@@ -165,8 +174,7 @@ class _WsPool:
         while bucket:
             ws, created = bucket.popleft()
             age = now - created
-            if (age > self.WS_POOL_MAX_AGE or ws._closed
-                    or ws.writer.transport.is_closing()):
+            if self._is_stale(ws, created, now):
                 # abort() возвращает сокет и буферы сразу, без ожидания
                 ws.abort()
                 continue
@@ -180,11 +188,25 @@ class _WsPool:
         self._schedule_refill(key, target_ip, domains)
         return None
 
+    def _is_stale(self, ws, created: float, now: float) -> bool:
+        return (now - created > self.WS_POOL_MAX_AGE or ws._closed
+                or ws.writer.transport.is_closing()
+                or ws.reader.at_eof()
+                or ws.reader.exception() is not None)
+
+    def available_domains(self, domains: List[str]) -> List[str]:
+        ordered = self.health.order(domains)
+        healthy = [d for d in ordered if self.health.is_available(d)]
+        return healthy or ordered[:2]
+
     def _schedule_refill(self, key, target_ip, domains):
-        if key in self._refilling:
+        existing = self._refilling.get(key)
+        if existing is not None and not existing.done():
             return
-        self._refilling.add(key)
-        self._spawn(self._refill(key, target_ip, domains))
+        self._refilling.pop(key, None)
+        task = self._spawn(self._refill(key, target_ip, domains))
+        if task is not None:
+            self._refilling[key] = task
 
     async def _refill(self, key, target_ip, domains):
         dc, is_media = key
@@ -214,29 +236,34 @@ class _WsPool:
             log.debug("WS pool refilled DC%d%s: %d ready",
                       dc, 'm' if is_media else '', len(bucket))
         finally:
-            self._refilling.discard(key)
+            if self._refilling.get(key) is asyncio.current_task():
+                self._refilling.pop(key, None)
 
-    @staticmethod
-    async def _connect_one(target_ip, domains) -> Optional[RawWebSocket]:
+    async def _connect_one(self, target_ip, domains) -> Optional[RawWebSocket]:
         async def _try(domain, fronted=False):
             try:
                 # Меняем sprinthost.ru на web.telegram.org!
                 sni_domain = "web.telegram.org" if fronted else None
                 async with _ws_connect_gate():
-                    return await RawWebSocket.connect(
+                    ws = await RawWebSocket.connect(
                         target_ip, domain, timeout=7 if fronted else 8,
                         sni=sni_domain)
+                self.health.report_success(domain)
+                return ws
             except WsHandshakeError as exc:
+                self.health.report_failure(domain, exc)
                 if exc.is_redirect:
                     raise
                 return None
-            except Exception:
+            except Exception as exc:
+                self.health.report_failure(domain, exc)
                 return None
 
         if not domains:
             return None
 
-        tasks = {asyncio.create_task(_try(d)) for d in domains}
+        candidate_domains = self.available_domains(domains)
+        tasks = {asyncio.create_task(_try(d)) for d in candidate_domains}
         pending = set(tasks)
         try:
             while pending:
@@ -267,8 +294,7 @@ class _WsPool:
         for key, bucket in list(self._idle.items()):
             alive = deque()
             for ws, created in bucket:
-                if (now - created > self.WS_POOL_MAX_AGE or ws._closed
-                        or ws.writer.transport.is_closing()):
+                if self._is_stale(ws, created, now):
                     ws.abort()
                 else:
                     alive.append((ws, created))
@@ -310,6 +336,7 @@ class _WsPool:
                 ws.abort()
         self._idle.clear()
         self._refilling.clear()
+        self.health.reset()
 
     async def aclose(self):
         self.reset()
@@ -521,6 +548,23 @@ async def _handle_client(reader, writer, secret: bytes):
         dc_key = f'{dc}{"m" if is_media else ""}'
         media_tag = " media" if is_media else ""
 
+        now = time.monotonic()
+        if dc_key in ws_blacklist and now >= ws_blacklist_until.get(dc_key, 0):
+            ws_blacklist.discard(dc_key)
+            ws_blacklist_until.pop(dc_key, None)
+
+        async def _run_fallback():
+            splitter_fb = None
+            try:
+                splitter_fb = MsgSplitter(proto_int)
+            except Exception:
+                pass
+            return await do_fallback(
+                clt_reader, clt_writer, relay_init, label,
+                dc, proxy_config.force_test_dc, is_media, media_tag,
+                ctx, splitter=splitter_fb,
+                h2_pool=_h2_pool, proto_tag=proto_tag)
+
         if dc not in proxy_config.dc_redirects or dc_key in ws_blacklist:
             if dc not in proxy_config.dc_redirects:
                 log.info("[%s] DC%d not in config -> fallback",
@@ -528,27 +572,19 @@ async def _handle_client(reader, writer, secret: bytes):
             else:
                 log.info("[%s] DC%d%s WS blacklisted -> fallback",
                          label, dc, media_tag)
-            splitter = None
-            try:
-                splitter = MsgSplitter(proto_int)
-            except Exception:
-                pass
-            ok = await do_fallback(
-                clt_reader, clt_writer, relay_init, label,
-                dc, proxy_config.force_test_dc, is_media, media_tag,
-                ctx, splitter=splitter)
+            ok = await _run_fallback()
             if not ok:
                 log.warning("[%s] DC%d%s no fallback available",
                             label, dc, media_tag)
             return
 
-        now = time.monotonic()
         fail_until = dc_fail_until.get(dc_key, 0)
         ws_timeout = WS_FAIL_TIMEOUT if now < fail_until else 10.0
 
-        domains = _ws_domains(dc, is_media)
+        domains = _ws_pool.available_domains(_ws_domains(dc, is_media))
         target = proxy_config.dc_redirects[dc]
         ws = None
+        ws_domain = None
         ws_failed_redirect = False
         all_redirects = True
 
@@ -560,21 +596,33 @@ async def _handle_client(reader, writer, secret: bytes):
             async def _try_domain(domain):
                 url = f'wss://{domain}/apiws'
                 log.info("[%s] DC%d%s -> %s via %s", label, dc, media_tag, url, target)
+                started = time.monotonic()
                 try:
                     async with _ws_connect_gate():
                         ws = await RawWebSocket.connect(
                             target, domain, timeout=ws_timeout)
+                    _ws_pool.health.report_success(
+                        domain, time.monotonic() - started)
                     return ('ok', ws, domain)
                 except WsHandshakeError as exc:
+                    _ws_pool.health.report_failure(domain, exc)
                     return ('redirect' if exc.is_redirect else 'error', exc, domain)
                 except Exception as exc:
+                    _ws_pool.health.report_failure(domain, exc)
                     return ('error', exc, domain)
             tasks = [asyncio.create_task(_try_domain(d)) for d in domains]
             pending = set(tasks)
             try:
                 while pending and ws is None:
                     done, pending = await asyncio.wait(
-                        pending, return_when=asyncio.FIRST_COMPLETED)
+                        pending, timeout=0.25,
+                        return_when=asyncio.FIRST_COMPLETED)
+                    if writer.transport.is_closing() or reader.at_eof():
+                        log.debug("[%s] client closed while connecting to WS",
+                                  label)
+                        return
+                    if not done:
+                        continue
                     for t in done:
                         try:
                             status, result, domain = t.result()
@@ -588,6 +636,7 @@ async def _handle_client(reader, writer, secret: bytes):
                             continue
                         if status == 'ok':
                             ws = result
+                            ws_domain = domain
                             all_redirects = False
                             break
                         stats.ws_errors += 1
@@ -618,24 +667,17 @@ async def _handle_client(reader, writer, secret: bytes):
         if ws is None:
             if ws_failed_redirect and all_redirects:
                 ws_blacklist.add(dc_key)
-                log.warning("[%s] DC%d%s blacklisted for WS (all 302)",
-                            label, dc, media_tag)
+                ws_blacklist_until[dc_key] = time.monotonic() + WS_BLACKLIST_TTL
+                log.warning("[%s] DC%d%s blacklisted for WS for %.0fs (all 302)",
+                            label, dc, media_tag, WS_BLACKLIST_TTL)
             elif ws_failed_redirect:
-                dc_fail_until[dc_key] = now + DC_FAIL_COOLDOWN
+                dc_fail_until[dc_key] = time.monotonic() + DC_FAIL_COOLDOWN
             else:
-                dc_fail_until[dc_key] = now + DC_FAIL_COOLDOWN
+                dc_fail_until[dc_key] = time.monotonic() + DC_FAIL_COOLDOWN
                 log.info("[%s] DC%d%s WS cooldown for %ds",
                          label, dc, media_tag, int(DC_FAIL_COOLDOWN))
 
-            splitter_fb = None
-            try:
-                splitter_fb = MsgSplitter(proto_int)
-            except Exception:
-                pass
-            ok = await do_fallback(
-                clt_reader, clt_writer, relay_init, label,
-                dc, proxy_config.force_test_dc, is_media, media_tag,
-                ctx, splitter=splitter_fb)
+            ok = await _run_fallback()
             if ok:
                 log.info("[%s] DC%d%s fallback closed",
                          label, dc, media_tag)
@@ -653,13 +695,47 @@ async def _handle_client(reader, writer, secret: bytes):
             pass
 
         # Соединение из пула может оказаться уже закрытым Telegram'ом: тогда
-        # ws.send() бросит исключение. Без finally такой WS (ssl-транспорт)
-        # оставался жить до сборщика мусора — это и была утечка.
+        # ws.send() бросит исключение. Если до первого ответа не было
+        # передано ни одного байта клиента, пробуем запасной маршрут вместо
+        # того, чтобы сразу оборвать клиента.
         try:
-            await ws.send(relay_init)
-            await bridge_ws_reencrypt(clt_reader, clt_writer, ws, label,
-                                      dc=dc, is_media=is_media,
-                                      ctx=ctx, splitter=splitter)
+            try:
+                await ws.send(relay_init)
+            except Exception as exc:
+                stats.connections_ws = max(0, stats.connections_ws - 1)
+                dc_fail_until[dc_key] = time.monotonic() + DC_FAIL_COOLDOWN
+                if ws_domain:
+                    _ws_pool.health.report_failure(ws_domain, exc)
+                log.warning("[%s] DC%d%s WS init failed (%r) -> fallback",
+                            label, dc, media_tag, exc)
+                try:
+                    await ws.close()
+                except BaseException:
+                    pass
+                ok = await _run_fallback()
+                if ok:
+                    log.info("[%s] DC%d%s fallback closed",
+                             label, dc, media_tag)
+                return
+
+            up_bytes, down_bytes, elapsed, close_reason = await bridge_ws_reencrypt(
+                clt_reader, clt_writer, ws, label,
+                dc=dc, is_media=is_media,
+                ctx=ctx, splitter=splitter, close_client=False)
+            if (up_bytes == 0 and down_bytes == 0
+                    and close_reason.startswith('upstream')):
+                stats.connections_ws = max(0, stats.connections_ws - 1)
+                dc_fail_until[dc_key] = time.monotonic() + DC_FAIL_COOLDOWN
+                if ws_domain:
+                    _ws_pool.health.report_failure(
+                        ws_domain, reason='empty_upstream',
+                        base_cooldown=30.0)
+                log.warning("[%s] DC%d%s WS closed before traffic (%s) -> fallback",
+                            label, dc, media_tag, close_reason)
+                ok = await _run_fallback()
+                if ok:
+                    log.info("[%s] DC%d%s fallback closed",
+                             label, dc, media_tag)
         finally:
             try:
                 await ws.close()
@@ -699,23 +775,29 @@ _client_tasks: Set[asyncio.Task] = set()
 
 
 async def _run(stop_event: Optional[asyncio.Event] = None):
-    global _server_instance, _server_stop_event
+    global _server_instance, _server_stop_event, _h2_pool
     _server_stop_event = stop_event
 
     _ws_pool.reset()
+    cf_worker_pool.reset()
     ws_blacklist.clear()
+    ws_blacklist_until.clear()
     dc_fail_until.clear()
     _client_tasks.clear()
+    _h2_pool = CfH2Pool() if proxy_config.h2_enabled else None
 
     # Домены CF берём из встроенного списка, без фоновой загрузки с GitHub.
     if proxy_config.fallback_cfproxy:
         user_domains = getattr(proxy_config, 'cfproxy_user_domains', [])
         if user_domains:
-            balancer.update_domains_list(user_domains)
+            balancer.update_domains_list(user_domains, preferred=user_domains[0])
             proxy_config.active_cfproxy_domain = user_domains[0]
         else:
-            balancer.update_domains_list(CFPROXY_DEFAULT_DOMAINS)
-            proxy_config.active_cfproxy_domain = random.choice(CFPROXY_DEFAULT_DOMAINS)
+            preferred = getattr(proxy_config, 'active_cfproxy_domain', '') or ''
+            if preferred not in CFPROXY_DEFAULT_DOMAINS:
+                preferred = CFPROXY_DEFAULT_DOMAINS[0]
+            balancer.update_domains_list(CFPROXY_DEFAULT_DOMAINS, preferred=preferred)
+            proxy_config.active_cfproxy_domain = preferred
     secret_bytes = bytes.fromhex(proxy_config.secret)
 
     def client_cb(r, w):
@@ -764,7 +846,11 @@ async def _run(stop_event: Optional[asyncio.Event] = None):
     if proxy_config.fallback_cfproxy:
         prio = 'CF first' if proxy_config.fallback_cfproxy_priority else 'TCP first'
         user_domain = "user" if proxy_config.cfproxy_user_domains else "auto"
-        log.info("  CF proxy:      enabled (%s | %s)", prio, user_domains)
+        log.info("  CF proxy:      enabled (%s | %s)", prio, user_domain)
+        if proxy_config.cfproxy_worker_domains:
+            log.info("  CF workers:    %d configured",
+                     len(proxy_config.cfproxy_worker_domains))
+        log.info("  H2 media:      %s", 'enabled' if _h2_pool else 'disabled')
     log.info("=" * 60)
     log.info("  Connect links:")
     if ftls:
@@ -779,7 +865,10 @@ async def _run(stop_event: Optional[asyncio.Event] = None):
             while True:
                 await asyncio.sleep(60)
                 bl = ', '.join(f'DC{k}' for k in sorted(ws_blacklist)) or 'none'
-                log.info("stats: %s | ws_bl: %s", stats.summary(), bl)
+                log.info("stats: %s | ws_bl: %s | cf: %s | worker: %s",
+                         stats.summary(), bl,
+                         balancer.health.summary(),
+                         cf_worker_pool.health.summary())
         except asyncio.CancelledError:
             raise
 
@@ -856,6 +945,17 @@ async def _run(stop_event: Optional[asyncio.Event] = None):
             await _ws_pool.aclose()
         except Exception:
             log.debug("WS pool close failed", exc_info=True)
+        try:
+            await cf_worker_pool.close()
+        except Exception:
+            log.debug("CF worker pool close failed", exc_info=True)
+        h2_pool = _h2_pool
+        _h2_pool = None
+        if h2_pool is not None:
+            try:
+                await h2_pool.close()
+            except Exception:
+                log.debug("H2 pool close failed", exc_info=True)
         # Задачи WS-пула (_refill/_connect_one) висят с таймаутами до 8с и без
         # отмены loop закрывается с «pending» → шум "Task was destroyed...".
         # Отменяем все прочие задачи и ждём их, чтобы шатдаун был чистым.
@@ -871,6 +971,15 @@ async def _run(stop_event: Optional[asyncio.Event] = None):
 
 def run_proxy(stop_event: Optional[asyncio.Event] = None):
     asyncio.run(_run(stop_event))
+
+
+def _cli_bool(value):
+    text = str(value).strip().lower()
+    if text in ('1', 'true', 'yes', 'on'):
+        return True
+    if text in ('0', 'false', 'no', 'off'):
+        return False
+    raise argparse.ArgumentTypeError(f'expected boolean value, got {value!r}')
 
 
 def main():
@@ -900,10 +1009,17 @@ def main():
     ap.add_argument('--cfproxy-domain', type=str, default='',
                     metavar='DOMAIN',
                     help='User defined Cloudflare-proxied domain for WS fallback')
+    ap.add_argument('--cfproxy-worker-domain', action='append', default=[],
+                    metavar='DOMAIN',
+                    help='Cloudflare Worker domain for WS fallback '
+                         '(may be repeated)')
     ap.add_argument('--no-cfproxy', action='store_true',
                     help='Disable Cloudflare proxy fallback')
-    ap.add_argument('--cfproxy-priority', type=bool, default=True,
+    ap.add_argument('--cfproxy-priority', type=_cli_bool, default=True,
+                    metavar='BOOL',
                     help='Try cfproxy before tcp fallback (default: true)')
+    ap.add_argument('--no-cfproxy-h2', action='store_true',
+                    help='Disable HTTP/2 media delivery through Cloudflare')
     ap.add_argument('--fake-tls-domain', type=str, default='',
                     metavar='DOMAIN',
                     help='Enable Fake TLS (ee-secret) masking with the given '
@@ -944,7 +1060,12 @@ def main():
     proxy_config.pool_size = max(0, args.pool_size)
     proxy_config.fallback_cfproxy = not args.no_cfproxy
     proxy_config.fallback_cfproxy_priority = args.cfproxy_priority
-    proxy_config.cfproxy_user_domain = args.cfproxy_domain
+    proxy_config.cfproxy_h2_media = not args.no_cfproxy_h2
+    user_cf_domains = [d.strip() for d in [args.cfproxy_domain] if d.strip()]
+    proxy_config.cfproxy_user_domains = user_cf_domains
+    proxy_config.cfproxy_worker_domains = [
+        d.strip() for d in args.cfproxy_worker_domain if d.strip()
+    ]
     proxy_config.fake_tls_domain = args.fake_tls_domain.strip()
     proxy_config.proxy_protocol = args.proxy_protocol
 

@@ -40,7 +40,13 @@ def _dd(s: str) -> str:
     ) + _S
 
 
-CFPROXY_DEFAULT_DOMAINS: List[str] = [_dd(d) for d in _CFPROXY_ENC]
+_decoded_cfproxy_domains: List[str] = [_dd(d) for d in _CFPROXY_ENC]
+# Prefer domains observed working on phone/PC; keep the rest as fallback.
+_preferred_cfproxy_domains = ['ebally.co.uk', 'sorokdva.co.uk', 'pomogite.co.uk']
+CFPROXY_DEFAULT_DOMAINS: List[str] = (
+    [d for d in _preferred_cfproxy_domains if d in _decoded_cfproxy_domains]
+    + [d for d in _decoded_cfproxy_domains if d not in _preferred_cfproxy_domains]
+)
 
 
 @dataclass
@@ -55,6 +61,7 @@ class ProxyConfig:
     fallback_cfproxy_priority: bool = True
     cfproxy_user_domains: List[str] = field(default_factory=list)
     cfproxy_worker_domains: List[str] = field(default_factory=list)
+    # Enabled with a short setup timeout: fast H2 helps media, slow H2 falls back to WS.
     cfproxy_h2_media: bool = True
     disable_secure: bool = False
     fake_tls_domain: str = ''

@@ -1,4 +1,4 @@
-"""Configuration constants for Sakura Flow application."""
+"""Configuration constants for Sakura Flow."""
 import sys
 from pathlib import Path
 

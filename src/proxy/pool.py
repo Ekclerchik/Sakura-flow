@@ -1,12 +1,12 @@
 import asyncio
 import logging
-import random
 import time
 
 from collections import deque
 from urllib.parse import urlencode
 from typing import Dict, List, Optional, Tuple
 
+from .balancer import DomainHealthTracker
 from .raw_websocket import RawWebSocket
 from .stats import stats
 from .config import proxy_config
@@ -28,6 +28,7 @@ class _CfWorkerPool:
         self._rotating: Dict[int, asyncio.Task] = {}
         self._refill_failures: Dict[int, int] = {}
         self._refill_after: Dict[int, float] = {}
+        self.health = DomainHealthTracker('cf-worker')
 
     async def get(self, dc: int, fallback_dst: str,
                   worker_domains: List[str]
@@ -160,20 +161,34 @@ class _CfWorkerPool:
         })
         path = f'/apiws?{query}'
         for worker_domain in self.available_domains(worker_domains):
+            started = time.monotonic()
             try:
                 ws = await RawWebSocket.connect(
                     worker_domain, worker_domain, timeout=8, path=path,
                     secure=False)
+                self.report_success(worker_domain, time.monotonic() - started)
                 return ws, worker_domain
             except Exception as exc:
-                log.debug("CF worker pool connect DC%d via %s for %s failed: %r",
-                          dc, worker_domain, fallback_dst, exc)
+                delay = self.report_failure(worker_domain, exc)
+                log.debug("CF worker pool connect DC%d via %s for %s failed "
+                          "(%s, cooldown %.0fs): %r",
+                          dc, worker_domain, fallback_dst,
+                          type(exc).__name__, delay, exc)
         return None
 
     def available_domains(self, worker_domains: List[str]) -> List[str]:
-        domains = list(dict.fromkeys(worker_domains))
-        random.shuffle(domains)
-        return domains
+        return self.health.order(worker_domains)
+
+    def report_success(self, domain: str, latency_s: Optional[float] = None) -> None:
+        self.health.report_success(domain, latency_s=latency_s)
+
+    def report_failure(self, domain: str, exc: Optional[BaseException] = None,
+                       *, reason: Optional[str] = None,
+                       status: Optional[int] = None,
+                       base_cooldown: Optional[float] = None) -> float:
+        return self.health.report_failure(
+            domain, exc, reason=reason, status=status,
+            base_cooldown=base_cooldown)
 
     async def _quiet_close(self, ws):
         try:
@@ -213,6 +228,7 @@ class _CfWorkerPool:
         self._rotating.clear()
         self._refill_failures.clear()
         self._refill_after.clear()
+        self.health.reset()
 
     async def close(self):
         tasks = list(self._rotating.values()) + list(self._refilling.values())

@@ -100,6 +100,34 @@ def get_traffic_stats():
         return 0.0, 0.0
 
 
+def _normalize_domain_line(line: str) -> str:
+    s = line.strip()
+    if not s or s.startswith('#'):
+        return s
+    # Convert Cyrillic/IDN domains to punycode for zapret/winws hostlists.
+    try:
+        s.encode('ascii')
+        return s.lower()
+    except UnicodeEncodeError:
+        try:
+            return s.encode('idna').decode('ascii').lower()
+        except Exception:
+            return s
+
+
+def _normalize_domain_text(text: str) -> str:
+    lines = []
+    for line in text.splitlines():
+        normalized = _normalize_domain_line(line)
+        if normalized or line.strip() == '':
+            # preserve non-empty normalized lines; drop accidental empty-only noise later
+            pass
+        if line.strip() == '':
+            continue
+        lines.append(normalized)
+    return "\n".join(lines)
+
+
 def read_blocklist():
     try:
         if not LIST_PATH.exists():
@@ -112,7 +140,7 @@ def read_blocklist():
 def save_blocklist(text):
     try:
         LIST_PATH.parent.mkdir(parents=True, exist_ok=True)
-        LIST_PATH.write_text(text.strip(), encoding=FILE_ENCODING)
+        LIST_PATH.write_text(_normalize_domain_text(text), encoding=FILE_ENCODING)
         return True
     except:
         return False
@@ -130,7 +158,7 @@ def read_ignore_list():
 def save_ignore_list(text):
     try:
         EXCLUDE_LIST_PATH.parent.mkdir(parents=True, exist_ok=True)
-        EXCLUDE_LIST_PATH.write_text(text.strip(), encoding=FILE_ENCODING)
+        EXCLUDE_LIST_PATH.write_text(_normalize_domain_text(text), encoding=FILE_ENCODING)
         return True
     except:
         return False
@@ -355,6 +383,9 @@ def start_mtproto_proxy(port=1443, host='127.0.0.1', secret=None):
             proxy_config.secret = secret
             proxy_config.dc_redirects = dc_opt
             proxy_config.fake_tls_domain = ''
+            last_cf = str(app_state.get('last_cfproxy_domain') or '').strip()
+            if last_cf:
+                proxy_config.active_cfproxy_domain = last_cf
 
             logging.info(f"[MTPROTO] proxy_config set: {proxy_config.port}:{proxy_config.host}")
             
@@ -551,10 +582,11 @@ def _tasklist_winws_running():
     с завершением процесса). Запускаем БЕЗ shell=True: аргументы и так списком,
     а лишний cmd.exe на каждый вызов ни к чему (замер: ~60мс → ~43мс)."""
     try:
-        r = subprocess.run(['tasklist', '/FI', 'IMAGENAME eq winws.exe'],
+        r = subprocess.run(['tasklist'],
                            capture_output=True, text=True, errors="replace",
                            timeout=10, creationflags=_NO_WINDOW)
-        return "winws.exe" in (r.stdout or "").lower()
+        out = (r.stdout or "").lower()
+        return ("winws.exe" in out) or ("winws2.exe" in out)
     except Exception:
         return False
 
@@ -582,7 +614,7 @@ def is_winws_running():
     if pid and psutil is not None:
         try:
             name = psutil.Process(pid).name()
-            if name and name.lower() == 'winws.exe':
+            if name and name.lower() in ('winws.exe', 'winws2.exe'):
                 return True
         except psutil.NoSuchProcess:
             pass
@@ -594,7 +626,7 @@ def is_winws_running():
         if psutil is not None:
             for proc in psutil.process_iter(['name']):
                 name = proc.info['name']
-                if name and name.lower() == 'winws.exe':
+                if name and name.lower() in ('winws.exe', 'winws2.exe'):
                     _winws_pid["v"] = proc.pid
                     return True
     except Exception:
@@ -792,6 +824,13 @@ def clear_discord_cache():
 
 GAME_FILTER_PATH = BASE_DIR / "zapret" / "utils" / "game_filter.enabled"
 IPSET_PATH = BASE_DIR / "zapret" / "lists" / "ipset-all.txt"
+YOUTUBE_WS_MODES = ("disabled", "ws-fake", "ws-disorder", "ws-disorder2")
+YOUTUBE_WS_LABELS = {
+    "disabled": "YT: off",
+    "ws-fake": "YT: ws-fake",
+    "ws-disorder": "YT: ws-disorder",
+    "ws-disorder2": "YT: ws-disorder2",
+}
 
 
 def get_game_filter_mode():
@@ -818,19 +857,29 @@ def set_game_filter_mode(mode):
 
 
 def get_ipset_status():
+    """Статус IPSet в терминах Flowseal service.bat:
+    пустой/отсутствующий файл -> any, 203.0.113.113/32 -> none, иначе -> loaded.
+    Раньше Sakura считала "0.0.0.0/0" режимом any, но Flowseal трактует это как
+    загруженный список (и winws2 реально применяет его как фильтр по IPv4)."""
     if not IPSET_PATH.exists():
         return "any"
-    # ipset-all.txt после "загрузить" содержит МногомЕГАБАЙТОВЫЙ список — но
-    # все sentinel-значения ("0.0.0.0/0", "203.0.113.113/32") помещаются в
-    # первые десятки байт. Раньше read_text() материализовал несколько МБ строк
-    # и до 3 раза за одно клик по кнопке (get/verify внутри set_ipset_mode).
-    with open(IPSET_PATH, "r", encoding="utf-8", errors="replace") as f:
-        text = f.read(128).strip()
-    if not text or text == "0.0.0.0/0":
-        return "any"
-    if text == "203.0.113.113/32":
-        return "none"
-    return "loaded"
+    # ipset-all.txt после "загрузить" содержит многомегабайтовый список, поэтому
+    # не читаем его целиком: ищем sentinel потоково и заодно проверяем, что файл
+    # не пустой (пустой файл = any, как в service.bat).
+    sentinel = b"203.0.113.113/32"
+    has_content = False
+    tail = b""
+    with open(IPSET_PATH, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            if not has_content and chunk.strip():
+                has_content = True
+            if sentinel in tail + chunk:
+                return "none"
+            tail = chunk[-len(sentinel):]
+    return "loaded" if has_content else "any"
 
 
 def set_ipset_mode(mode):
@@ -845,7 +894,8 @@ def set_ipset_mode(mode):
     if mode == "any":
         if need_backup:
             IPSET_PATH.replace(backup)
-        IPSET_PATH.write_text("0.0.0.0/0\n", encoding="utf-8")
+        # Flowseal "any" — пустой файл, а не 0.0.0.0/0 (тот считается loaded).
+        IPSET_PATH.write_text("", encoding="utf-8")
     elif mode == "none":
         if need_backup:
             IPSET_PATH.replace(backup)
@@ -861,6 +911,29 @@ def set_ipset_mode(mode):
         logging.error(f"[IPSet] Verification failed: expected {mode}, got {get_ipset_status()}")
         return False
     return True
+
+def get_youtube_ws_mode():
+    mode = str((state.load_state() or {}).get("youtube_ws_mode", "ws-disorder") or "ws-disorder").strip().lower()
+    return mode if mode in YOUTUBE_WS_MODES else "ws-disorder"
+
+
+def set_youtube_ws_mode(mode):
+    mode = str(mode or "ws-disorder").strip().lower()
+    if mode not in YOUTUBE_WS_MODES:
+        mode = "ws-disorder"
+    state.save_state(youtube_ws_mode=mode)
+    # Дублируем в файл Flowseal, чтобы ручной запуск .bat/service.bat видел тот же режим.
+    try:
+        yt_file = BASE_DIR / "zapret" / "utils" / "youtube_ws.enabled"
+        yt_file.write_text(f"mode={mode}\n", encoding="utf-8")
+    except OSError:
+        pass
+    return get_youtube_ws_mode() == mode
+
+
+def get_youtube_ws_label(mode=None):
+    mode = get_youtube_ws_mode() if mode is None else str(mode).strip().lower()
+    return YOUTUBE_WS_LABELS.get(mode, YOUTUBE_WS_LABELS["ws-disorder"])
 
 
 def _nslookup(args):
