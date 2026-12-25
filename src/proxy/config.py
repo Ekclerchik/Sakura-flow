@@ -1,3 +1,4 @@
+import base64
 import os
 import socket as _socket
 
@@ -48,6 +49,50 @@ CFPROXY_DEFAULT_DOMAINS: List[str] = (
     + [d for d in _decoded_cfproxy_domains if d not in _preferred_cfproxy_domains]
 )
 
+# Personal Cloudflare Worker domains tried before the public CF proxy pool.
+# Obfuscated like _CFPROXY_ENC; this hides the hostname from casual reading only.
+_CFPROXY_WORKER_ENC: List[str] = [
+    'HwQZFF8NSAgFGRYaAEYBBABfD0IOBREYERcXA18JGgYUG0xaR1wWQhQHCgUATw8QBA',
+]
+_WORKER_ENC_KEY = b'sakura-flow'
+
+
+def _dw(s: str) -> str:
+    raw = base64.urlsafe_b64decode(s + '=' * (-len(s) % 4))
+    return bytes(b ^ _WORKER_ENC_KEY[i % len(_WORKER_ENC_KEY)]
+                 for i, b in enumerate(raw)).decode('ascii')
+
+
+CFPROXY_WORKER_DOMAINS: List[str] = [_dw(s) for s in _CFPROXY_WORKER_ENC]
+
+
+def normalize_cfproxy_worker_domains(values) -> List[str]:
+    result: List[str] = []
+    for raw in values or []:
+        domain = str(raw).strip()
+        if not domain:
+            continue
+        if '://' in domain:
+            domain = domain.split('://', 1)[1]
+        domain = domain.split('/', 1)[0].strip().lower()
+        if domain and domain not in result:
+            result.append(domain)
+    return result
+
+
+def cfproxy_worker_label(domain: str) -> str:
+    """Safe log label: never write the real worker hostname to logs."""
+    try:
+        index = proxy_config.cfproxy_worker_domains.index(domain)
+    except (NameError, ValueError):
+        return 'cf-worker'
+    labels = getattr(proxy_config, 'cfproxy_worker_labels', None) or []
+    if index < len(labels):
+        alias = str(labels[index]).strip()
+        if alias:
+            return alias
+    return f'lera-lenivaia-tvar.co.uk'
+
 
 @dataclass
 class ProxyConfig:
@@ -60,7 +105,10 @@ class ProxyConfig:
     fallback_cfproxy: bool = True
     fallback_cfproxy_priority: bool = True
     cfproxy_user_domains: List[str] = field(default_factory=list)
-    cfproxy_worker_domains: List[str] = field(default_factory=list)
+    cfproxy_worker_domains: List[str] = field(
+        default_factory=lambda: list(CFPROXY_WORKER_DOMAINS))
+    # Optional display-only aliases for logs (state: cfproxy_worker_labels).
+    cfproxy_worker_labels: List[str] = field(default_factory=list)
     # Enabled with a short setup timeout: fast H2 helps media, slow H2 falls back to WS.
     cfproxy_h2_media: bool = True
     disable_secure: bool = False

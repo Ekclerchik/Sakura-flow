@@ -112,10 +112,6 @@ except ImportError:  # не-Windows окружение / тесты
 # новое консольное окно, которое мелькает при каждой операции со службой.
 _NO_WINDOW = 0x08000000  # subprocess.CREATE_NO_WINDOW
 
-# 0x8032000A FWP_E_IN_USE — старые фильтры WinDivert/WFP ещё не освободились
-# после предыдущего winws. Служба сразу падает, sc start висит без RUNNING.
-_FWP_E_IN_USE = 2150760458
-
 # Имя драйвера в SCM. Один и тот же ключ и для диагностики, и для финального Exit.
 _WINDIVERT_SERVICE = "WinDivert"
 
@@ -272,91 +268,6 @@ def _winws_running():
     except ImportError:
         from src.tools import is_winws_running
     return is_winws_running()
-
-
-# Признаки того, что winws не смог открыть фильтр WinDivert из-за залипших
-# объектов WFP (FWP_E_IN_USE / 0x8032000A).
-_WINDIVERT_FILTER_ERRORS = (
-    "error opening filter",
-    "referenced by other objects",
-)
-
-def winws_filter_error():
-    """Конкретная строка ошибки открытия фильтра WinDivert из winws.log, если
-    файл существует. В проекте лог winws не ведётся (стратегия не логирует), так
-    что это запасной источник — например, старый/ручной лог."""
-    try:
-        data = (BAT_DIR / "winws.log").read_text(encoding="utf-8",
-                                                 errors="replace")
-    except OSError:
-        return None
-    for line in reversed(data.splitlines()[-80:]):
-        low = line.lower()
-        if any(marker in low for marker in _WINDIVERT_FILTER_ERRORS):
-            return line.strip()
-    return None
-
-
-def _service_exit_code():
-    """WIN32_EXIT_CODE службы (1067 = winws аварийно завершился на старте)."""
-    q = _sc_query()
-    out = (q.stdout or "") if q else ""
-    m = re.search(r"WIN32_EXIT_CODE\s*:\s*(\d+)", out)
-    try:
-        return int(m.group(1)) if m else None
-    except (AttributeError, ValueError):
-        return None
-
-
-def describe_start_failure():
-    """Разбор, почему winws не поднялся: факты окружения + вероятные причины.
-    Идёт и в файловый лог, и в уведомление трея. Лога winws не требует (его в
-    проекте нет), опирается на код выхода службы и состояние драйвера/файлов."""
-    lines = ["winws не запустился (служба не дошла до RUNNING)."]
-
-    facts = []
-    code = _service_exit_code()
-    if code == _FWP_E_IN_USE:
-        facts.append("FWP_E_IN_USE (0x8032000A): старые фильтры WinDivert ещё не освободились")
-    elif code not in (None, 0, 1073):
-        facts.append(f"код выхода службы: {code} "
-                     f"(1067 = winws аварийно завершился при старте)")
-    if windivert_stuck():
-        facts.append("драйвер WinDivert в состоянии STOP_PENDING")
-    bin_dir = BAT_DIR / "bin"
-    winws_name = "winws2.exe" if (bin_dir / "winws2.exe").exists() else "winws.exe"
-    missing = [f for f in (winws_name, "WinDivert.dll", "WinDivert64.sys",
-                           "cygwin1.dll") if not (bin_dir / f).exists()]
-    if missing:
-        facts.append("отсутствуют файлы: " + ", ".join(missing))
-    werr = winws_filter_error()
-    if werr:
-        facts.append("winws: " + werr)
-
-    if facts:
-        lines.append("Факты:")
-        lines.extend("  - " + f for f in facts)
-
-    # Окружение на момент разбора (сеть/тип подключения/TCP timestamps/
-    # WinDivert/BFE). Баги 2/3 («не десинкается», «Wi-Fi vs Ethernet») без
-    # этих фактов в логе не отличить от ошибки стратегии.
-    try:
-        lines.append("Состояние на момент вызова:")
-        lines.extend("  - " + l for l in _diag_environment_lines())
-    except Exception as e:
-        logging.debug(f"[SERVICE] Диагностика окружения недоступна: {e}")
-
-    lines.append("Вероятные причины (по частоте):")
-    lines.append("  - залипшие объекты WinDivert (FWP_E_IN_USE, «referenced by "
-                 "other objects»): прошлый winws/драйвер не освободил WFP-фильтр "
-                 "— обычно лечится ПЕРЕЗАГРУЗКОЙ ПК.")
-    lines.append("  - фильтр держит другой winws.exe/winws2.exe или «зависшая» служба "
-                 "SakuraFlowService — нажми Stop и повтори старт.")
-    lines.append("  - неполная/повреждённая папка zapret\\bin (нет winws.exe/winws2.exe / "
-                 "WinDivert.dll / WinDivert64.sys / cygwin1.dll).")
-    lines.append("  - нет прав администратора, либо антивирус блокирует загрузку "
-                 "WinDivert64.sys.")
-    return "\n".join(lines)
 
 
 def windivert_stuck():
@@ -603,11 +514,9 @@ def _service_state(name):
 
 
 def _diag_environment_lines(ts=None, windivert=None, has_route=None):
-    """Список строк-фактов окружения на момент старта winws. Логируется при
-    каждом запуске и добавляется в describe_start_failure — разбор жалоб
-    «не десинкается» не должен требовать вопросов к пользователю (баги 2/3).
+    """Список строк-фактов окружения на момент старта winws.
     ts/windivert/has_route передаёт _start_locked, чтобы не повторять уже
-    сделанные netsh/sc query; failure-путь вызывает без аргументов и проверяет заново."""
+    сделанные netsh/sc query."""
     if ts is None:
         ts = _tcp_timestamps_enabled()
     ts_txt = ("включены" if ts else
@@ -1017,8 +926,7 @@ def _start_locked(batch_path, display_version):
     if ok:
         return True
     logging.info(f"[SERVICE] Тайминг: неудачный старт всего {_ms(t_total)}мс")
-    logging.error("[SERVICE] winws не запустился (служба не дошла до "
-                  "RUNNING).\n" + describe_start_failure())
+    logging.error("[SERVICE] winws не запустился (служба не дошла до RUNNING)")
     return False
 
 

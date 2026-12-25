@@ -3,7 +3,7 @@ local log = DLOG or print
 -- шаблон
 local blobs = {
 	ACTIVE_DISCORD    = "ACTIVE_DISCORD_UDP.bin",
-	ACTIVE_GAME       = "ACTIVE_GAME_UDP.bin",
+	quic_vozdyhan     = "ACTIVE_GAME_UDP_www_windy_com.bin",
 	quic_fishkarelia  = "quic_initial_fishkarelia_ru.bin",
 	quic_google       = "quic_initial_www_google_com.bin",
 	stun2             = "stun2.bin",

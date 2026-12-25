@@ -9,7 +9,7 @@ from urllib.parse import urlencode
 from .utils import *
 from .stats import stats
 from .balancer import balancer
-from .config import proxy_config
+from .config import proxy_config, cfproxy_worker_label
 from .raw_websocket import RawWebSocket
 from .pool import cf_worker_pool
 from .network_debug import WsActivity
@@ -212,8 +212,8 @@ async def _cfproxy_worker_fallback(reader, writer, relay_init, label,
         dc, fallback_dst, worker_domains)
     if pooled:
         ws, worker_domain = pooled
-        log.info("[%s] DC%d%s -> CF worker pool hit via %s for %s",
-                 label, dc, media_tag, worker_domain, fallback_dst)
+        log.info("[%s] DC%d%s -> CF worker pool hit via %s",
+                 label, dc, media_tag, cfproxy_worker_label(worker_domain))
     else:
         query = urlencode({
             'dst': fallback_dst,
@@ -224,8 +224,8 @@ async def _cfproxy_worker_fallback(reader, writer, relay_init, label,
         ws = None
         worker_domain = None
         for candidate in cf_worker_pool.available_domains(worker_domains):
-            log.info("[%s] DC%d%s -> trying CF worker %s for %s",
-                     label, dc, media_tag, candidate, fallback_dst)
+            log.info("[%s] DC%d%s -> trying CF worker %s",
+                     label, dc, media_tag, cfproxy_worker_label(candidate))
             started = time.monotonic()
             try:
                 ws = await RawWebSocket.connect(candidate, candidate,
@@ -239,7 +239,8 @@ async def _cfproxy_worker_fallback(reader, writer, relay_init, label,
                 delay = cf_worker_pool.report_failure(candidate, exc)
                 log.warning("[%s] DC%d%s CF worker %s failed "
                             "(cooldown %.0fs): %s",
-                            label, dc, media_tag, candidate, delay, repr(exc))
+                            label, dc, media_tag,
+                            cfproxy_worker_label(candidate), delay, repr(exc))
                 continue
 
         if ws is None:
@@ -253,7 +254,8 @@ async def _cfproxy_worker_fallback(reader, writer, relay_init, label,
         delay = cf_worker_pool.report_failure(worker_domain, exc)
         log.warning("[%s] DC%d%s CF worker %s init failed "
                     "(cooldown %.0fs): %r",
-                    label, dc, media_tag, worker_domain, delay, exc)
+                    label, dc, media_tag,
+                    cfproxy_worker_label(worker_domain), delay, exc)
         try:
             await ws.close()
         except BaseException:
@@ -270,7 +272,8 @@ async def _cfproxy_worker_fallback(reader, writer, relay_init, label,
             base_cooldown=30.0)
         log.warning("[%s] DC%d%s CF worker %s closed before traffic "
                     "(%s, cooldown %.0fs)",
-                    label, dc, media_tag, worker_domain, reason, delay)
+                    label, dc, media_tag,
+                    cfproxy_worker_label(worker_domain), reason, delay)
         return False
     return True
 

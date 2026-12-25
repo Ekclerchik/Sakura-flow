@@ -50,7 +50,7 @@ start "zapret: %~n0" /min "%BIN%winws2.exe" --wf-tcp-out=80,443,2053,2083,2087,2
 --filter-tcp=2053,2083,2087,2096,8443 ^
 --hostlist-domains=discord.media ^
 --payload=tls_client_hello ^
---lua-desync=fake:blob=quic_fishkarelia:tcp_ts=-600000:repeats=6 ^
+--lua-desync=fake:blob=tls_losinyiostrov:tcp_ts=-600000:repeats=6 ^
 --new ^
 
 --name="Google Quic" ^
@@ -58,10 +58,10 @@ start "zapret: %~n0" /min "%BIN%winws2.exe" --wf-tcp-out=80,443,2053,2083,2087,2
 --hostlist="%LISTS%list-google.txt" ^
 --out-range=-n4 ^
 --payload=quic_initial ^
---lua-desync=fake:blob=quicfish:repeats=4 ^
+--lua-desync=fake:blob=quic_vozdyhan:repeats=4 ^
 --lua-desync=send:ipfrag ^
 --lua-desync=drop ^
---new ^ 
+--new ^
 
 --name="Domain TLS" ^
 --filter-tcp=80,443 ^
@@ -114,4 +114,4 @@ start "zapret: %~n0" /min "%BIN%winws2.exe" --wf-tcp-out=80,443,2053,2083,2087,2
 --import=i ^
 --out-range=-n3 ^
 --payload=all ^
---lua-desync=fake:blob=ACTIVE_GAME:repeats=12:payload=all   
+--lua-desync=fake:blob=quic_vozdyhan:repeats=4:payload=all

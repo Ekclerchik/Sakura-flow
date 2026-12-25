@@ -328,11 +328,13 @@ def start_mtproto_proxy(port=1443, host='127.0.0.1', secret=None):
     logging.debug(f"[MTPROTO] Proxy {host}:{port} starting...")
 
     try:
-        from src.proxy.config import proxy_config
+        from src.proxy.config import (proxy_config,
+                                       normalize_cfproxy_worker_domains)
         from src import tg_ws_proxy
         logging.info("[MTPROTO] Import via 'from src' worked")
     except ImportError:
-        from proxy.config import proxy_config
+        from proxy.config import (proxy_config,
+                                  normalize_cfproxy_worker_domains)
         import tg_ws_proxy
         logging.info("[MTPROTO] Import via 'import' worked")
 
@@ -386,6 +388,19 @@ def start_mtproto_proxy(port=1443, host='127.0.0.1', secret=None):
             last_cf = str(app_state.get('last_cfproxy_domain') or '').strip()
             if last_cf:
                 proxy_config.active_cfproxy_domain = last_cf
+            state_workers = app_state.get("cfproxy_worker_domains")
+            if isinstance(state_workers, str):
+                state_workers = [state_workers]
+            workers = normalize_cfproxy_worker_domains(state_workers)
+            if workers:
+                proxy_config.cfproxy_worker_domains = workers
+            state_labels = app_state.get("cfproxy_worker_labels")
+            if isinstance(state_labels, str):
+                state_labels = [state_labels]
+            if isinstance(state_labels, list):
+                proxy_config.cfproxy_worker_labels = [
+                    str(item).strip() for item in state_labels if str(item).strip()
+                ]
 
             logging.info(f"[MTPROTO] proxy_config set: {proxy_config.port}:{proxy_config.host}")
             

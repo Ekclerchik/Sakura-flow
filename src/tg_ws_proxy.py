@@ -27,7 +27,10 @@ if __name__ == '__main__' and (__package__ is None or __package__ == ''):
 try:
     from src.proxy.utils import *
     from src.proxy.stats import stats
-    from src.proxy.config import proxy_config, parse_dc_ip_list, CFPROXY_DEFAULT_DOMAINS
+    from src.proxy.config import (
+        proxy_config, parse_dc_ip_list, CFPROXY_DEFAULT_DOMAINS,
+        normalize_cfproxy_worker_domains,
+    )
     from src.proxy.bridge import MsgSplitter, CryptoCtx, do_fallback, bridge_ws_reencrypt
     from src.proxy.raw_websocket import RawWebSocket, WsHandshakeError, set_sock_opts
     from src.proxy.fake_tls import proxy_to_masking_domain, verify_client_hello, build_server_hello, FakeTlsStream, TLS_RECORD_HANDSHAKE
@@ -37,7 +40,10 @@ try:
 except ImportError:
     from proxy.utils import *
     from proxy.stats import stats
-    from proxy.config import proxy_config, parse_dc_ip_list, CFPROXY_DEFAULT_DOMAINS
+    from proxy.config import (
+        proxy_config, parse_dc_ip_list, CFPROXY_DEFAULT_DOMAINS,
+        normalize_cfproxy_worker_domains,
+    )
     from proxy.bridge import MsgSplitter, CryptoCtx, do_fallback, bridge_ws_reencrypt
     from proxy.raw_websocket import RawWebSocket, WsHandshakeError, set_sock_opts
     from proxy.fake_tls import proxy_to_masking_domain, verify_client_hello, build_server_hello, FakeTlsStream, TLS_RECORD_HANDSHAKE
@@ -868,7 +874,7 @@ async def _run(stop_event: Optional[asyncio.Event] = None):
                 log.info("stats: %s | ws_bl: %s | cf: %s | worker: %s",
                          stats.summary(), bl,
                          balancer.health.summary(),
-                         cf_worker_pool.health.summary())
+                         cf_worker_pool.health_summary())
         except asyncio.CancelledError:
             raise
 
@@ -1063,9 +1069,10 @@ def main():
     proxy_config.cfproxy_h2_media = not args.no_cfproxy_h2
     user_cf_domains = [d.strip() for d in [args.cfproxy_domain] if d.strip()]
     proxy_config.cfproxy_user_domains = user_cf_domains
-    proxy_config.cfproxy_worker_domains = [
-        d.strip() for d in args.cfproxy_worker_domain if d.strip()
-    ]
+    cli_worker_domains = normalize_cfproxy_worker_domains(
+        args.cfproxy_worker_domain)
+    if cli_worker_domains:
+        proxy_config.cfproxy_worker_domains = cli_worker_domains
     proxy_config.fake_tls_domain = args.fake_tls_domain.strip()
     proxy_config.proxy_protocol = args.proxy_protocol
 

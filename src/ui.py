@@ -1361,18 +1361,14 @@ def create_tray_app(bat_files, register_sleep_handler=None):
         update_start_btn(start_btn, running)
 
     def _notify_start_failure():
-        """Показать пользователю причину, почему winws не поднялся (а не только
-        писать в файловый лог)."""
-        try:
-            detail = service.describe_start_failure()
-        except Exception as e:
-            detail = f"Не удалось собрать диагностику: {e}"
-        logging.error(f"[toggle_strategy] winws не запустился:\n{detail}")
+        """Показать пользователю, что winws не поднялся."""
+        msg = "Служба не дошла до состояния RUNNING."
+        logging.error(f"[toggle_strategy] winws не запустился: {msg}")
         # Этот метод зовётся из воркера: showMessage — GUI-API, поэтому
         # показываем уведомление через тот же queued-мост.
         def _show():
             try:
-                tray.showMessage("Sakura Flow — winws не запустился", detail,
+                tray.showMessage("Sakura Flow — winws не запустился", msg,
                                  QSystemTrayIcon.Warning, 12000)
             except Exception:
                 pass

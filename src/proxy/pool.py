@@ -9,7 +9,7 @@ from typing import Dict, List, Optional, Tuple
 from .balancer import DomainHealthTracker
 from .raw_websocket import RawWebSocket
 from .stats import stats
-from .config import proxy_config
+from .config import proxy_config, cfproxy_worker_label
 from .utils import DC_DEFAULT_IPS
 
 log = logging.getLogger('tg-mtproto-proxy')
@@ -50,7 +50,7 @@ class _CfWorkerPool:
             stats.cf_pool_hits += 1
             log.debug(
                 "CF worker pool hit DC%d via %s (age=%.1fs, left=%d)",
-                dc, worker_domain, age, len(bucket))
+                dc, cfproxy_worker_label(worker_domain), age, len(bucket))
             self._schedule_refill(dc, fallback_dst, worker_domains)
             return ws, worker_domain
 
@@ -105,8 +105,8 @@ class _CfWorkerPool:
                     self.REFILL_BACKOFF_MAX,
                 )
                 self._refill_after[dc] = time.monotonic() + delay
-                log.info("CF worker pool refill failed for DC%d, retry in %.0fs",
-                         dc, delay)
+                log.warning("CF worker pool refill failed for DC%d, retry in %.0fs",
+                            dc, delay)
             log.debug("CF worker pool refilled DC%d: %d ready",
                       dc, len(bucket))
         finally:
@@ -165,19 +165,32 @@ class _CfWorkerPool:
             try:
                 ws = await RawWebSocket.connect(
                     worker_domain, worker_domain, timeout=8, path=path,
-                    secure=False)
+                    secure=not proxy_config.disable_secure)
                 self.report_success(worker_domain, time.monotonic() - started)
                 return ws, worker_domain
             except Exception as exc:
                 delay = self.report_failure(worker_domain, exc)
-                log.debug("CF worker pool connect DC%d via %s for %s failed "
-                          "(%s, cooldown %.0fs): %r",
-                          dc, worker_domain, fallback_dst,
-                          type(exc).__name__, delay, exc)
+                reason = (type(exc).__name__.lower()
+                          + ' ' + str(exc).lower())
+                is_timeout = (isinstance(exc, (asyncio.TimeoutError,
+                                               TimeoutError))
+                              or 'timeout' in reason
+                              or 'timed out' in reason)
+                emit = log.warning if is_timeout else log.debug
+                emit("CF worker pool connect DC%d via %s failed "
+                     "(%s, cooldown %.0fs): %r",
+                     dc, cfproxy_worker_label(worker_domain),
+                     type(exc).__name__, delay, exc)
         return None
 
     def available_domains(self, worker_domains: List[str]) -> List[str]:
         return self.health.order(worker_domains)
+
+    def health_summary(self) -> str:
+        text = self.health.summary()
+        for domain in proxy_config.cfproxy_worker_domains:
+            text = text.replace(domain, cfproxy_worker_label(domain))
+        return text
 
     def report_success(self, domain: str, latency_s: Optional[float] = None) -> None:
         self.health.report_success(domain, latency_s=latency_s)
